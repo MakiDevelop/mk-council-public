@@ -1,4 +1,8 @@
+![mk-council banner](docs/hero.png)
+
 # mk-council
+
+**English** | [繁體中文](README.zh-TW.md) | [日本語](README.ja.md)
 
 > A local SQLite-based coordination substrate that adds a resilience layer to MCP-based agent workflows.
 >
