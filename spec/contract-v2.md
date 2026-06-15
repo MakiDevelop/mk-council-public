@@ -135,3 +135,27 @@
   - These fields are not binding; they are informational and reserved.
   - Governance semantics (High provisional with 48h TTL, Critical block) are reserved for a future phase.
 
+## 12. ACA L5 Decision primitives
+
+- Decision lifecycle APIs are added on top of the routing substrate:
+  - `POST /propose_decision`
+  - `POST /review_decision`
+  - `POST /submit_review`
+  - `POST /ratify_decision`
+  - `POST /veto_decision`
+  - `GET /decision/{decision_id}`
+  - `GET /decisions?status=...&risk_level=...`
+- Decisions use status values:
+  - `proposed`
+  - `under_review`
+  - `ratified`
+  - `in_effect`
+  - `superseded`
+  - `revoked`
+- Risk levels are `low`, `medium`, `high`, and `critical`.
+- Risk classification may upgrade caller-provided risk based on proposal content; it must not downgrade explicit caller risk.
+- Ratification rules:
+  - `low` decisions may self-ratify from `proposed`.
+  - `medium` and higher decisions require separation of duties between proposer and ratifier.
+  - `high` and higher decisions require at least one independent review.
+  - `critical` decisions require at least one substantive review.

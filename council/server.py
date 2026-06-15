@@ -12,6 +12,7 @@ from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
+from urllib.parse import parse_qs, urlparse
 from uuid import uuid4
 from council.backends import Backend, BackendOutcome, BackendResult, BackendState, BackendUnavailableError, TaskPayload
 from council.backends.mock import MockBackend, MockBehavior
@@ -26,6 +27,9 @@ DEFAULT_MOCK_BACKEND_ID = 'mock-memory'
 _BREAKER_POLICY_DEFAULTS: dict[str, float | int | None] = {'ewma_alpha': 0.2, 'error_rate_threshold': None, 'min_error_samples': 5, 'latency_threshold_ms': None, 'failure_threshold': None}
 _BREAKER_POLICY_OVERRIDES: dict[str, dict[str, float | int | None]] = {'mem0': {'ewma_alpha': 0.35, 'error_rate_threshold': 0.4, 'min_error_samples': 5, 'latency_threshold_ms': 30000, 'failure_threshold': 10}, 'ollama': {'ewma_alpha': 0.35, 'error_rate_threshold': 0.4, 'min_error_samples': 5, 'latency_threshold_ms': 30000}}
 _ISO_8601_UTC = '%Y-%m-%dT%H:%M:%SZ'
+_RISK_LEVELS = ('low', 'medium', 'high', 'critical')
+_DECISION_STATUSES = ('proposed', 'under_review', 'ratified', 'in_effect', 'superseded', 'revoked')
+_REVIEW_POSITIONS = ('approve', 'oppose', 'conditional_approve')
 
 def _breaker_policy(backend_id: str) -> dict[str, float | int | None]:
     return {**_BREAKER_POLICY_DEFAULTS, **_BREAKER_POLICY_OVERRIDES.get(backend_id, {})}
@@ -51,6 +55,24 @@ def _parse_timestamp(value: str | None) -> datetime | None:
     if value is None:
         return None
     return datetime.strptime(value, _ISO_8601_UTC).replace(tzinfo=timezone.utc)
+
+def _risk_rank(risk_level: str) -> int:
+    return _RISK_LEVELS.index(risk_level)
+
+def _max_risk(left: str, right: str) -> str:
+    return left if _risk_rank(left) >= _risk_rank(right) else right
+
+def _json_text_contains(value: Any, needles: tuple[str, ...]) -> bool:
+    haystack = json.dumps(value, ensure_ascii=False).lower()
+    return any(needle in haystack for needle in needles)
+
+def _classify_risk(requested_risk: str, proposal: Mapping[str, Any]) -> str:
+    risk_level = requested_risk
+    if _json_text_contains(proposal, ('production', 'prod', 'deploy', 'migration', 'database', 'secrets')):
+        risk_level = _max_risk(risk_level, 'high')
+    if _json_text_contains(proposal, ('irreversible', 'delete production', 'drop table', 'credential leak')):
+        risk_level = _max_risk(risk_level, 'critical')
+    return risk_level
 
 def _envelope_dict(category: ErrorCategory, *, message: str, next_action: NextAction, http_status: HTTPStatus=HTTPStatus.OK, backend: str | None=None, breaker_state: str | None=None, retryable: bool=False, suggested_backends: list[str] | None=None, details: dict[str, Any] | None=None, **extra: Any) -> tuple[int, dict[str, Any]]:
     return (http_status, build_error_response(category, message=message, next_action=next_action, retryable=retryable, backend=backend, breaker_state=breaker_state, suggested_backends=suggested_backends, details=details, **extra))
@@ -376,6 +398,231 @@ class CouncilRuntime:
             return _internal_error(f'failed to record dissent: {exc}')
         return (HTTPStatus.CREATED, {'ok': True, 'dissent_id': dissent_id, 'status': 'open'})
 
+    def _decision_dict(self, row: sqlite3.Row, reviews: list[sqlite3.Row] | None = None) -> dict[str, Any]:
+        body = {
+            'decision_id': row['decision_id'],
+            'title': row['title'],
+            'status': row['status'],
+            'risk_level': row['risk_level'],
+            'proposer_principal_id': row['proposer_principal_id'],
+            'proposer_role_id': row['proposer_role_id'],
+            'proposal': _decode_json(row['proposal_json']),
+            'ratification': _decode_json(row['ratification_json']),
+            'review_deadline': row['review_deadline'],
+            'effective_at': row['effective_at'],
+            'review_by': row['review_by'],
+            'supersedes': row['supersedes'],
+            'superseded_by': row['superseded_by'],
+            'created_at': row['created_at'],
+            'updated_at': row['updated_at'],
+        }
+        if reviews is not None:
+            body['reviews'] = [self._review_dict(review) for review in reviews]
+        return body
+
+    def _review_dict(self, row: sqlite3.Row) -> dict[str, Any]:
+        return {
+            'review_id': row['review_id'],
+            'decision_id': row['decision_id'],
+            'reviewer_principal_id': row['reviewer_principal_id'],
+            'reviewer_role_id': row['reviewer_role_id'],
+            'position': row['position'],
+            'reasoning': row['reasoning'],
+            'risk_categories': _decode_json(row['risk_categories']) if row['risk_categories'] is not None else [],
+            'evidence_ids': _decode_json(row['evidence_ids']) if row['evidence_ids'] is not None else [],
+            'created_at': row['created_at'],
+        }
+
+    def _fetch_decision(self, connection: sqlite3.Connection, decision_id: str) -> sqlite3.Row | None:
+        return connection.execute('SELECT * FROM decisions WHERE decision_id = ?', (decision_id,)).fetchone()
+
+    def _propose_decision_request(self, request: Mapping[str, Any]) -> tuple[int, dict[str, Any]]:
+        title = request.get('title')
+        if not isinstance(title, str) or not title.strip():
+            return _invalid_argument('title is required')
+        requested_risk = request.get('risk_level', 'low')
+        if not isinstance(requested_risk, str) or requested_risk not in _RISK_LEVELS:
+            return _invalid_argument(f'risk_level must be one of {_RISK_LEVELS}', details={'risk_level': requested_risk})
+        proposer = request.get('proposer')
+        if not isinstance(proposer, str) or not proposer.strip():
+            return _invalid_argument('proposer is required')
+        proposer_role_id = request.get('proposer_role_id')
+        if proposer_role_id is not None and not isinstance(proposer_role_id, str):
+            return _invalid_argument('proposer_role_id must be a string or null')
+        proposal = request.get('proposal')
+        if not isinstance(proposal, Mapping):
+            return _invalid_argument('proposal must be an object')
+        risk_level = _classify_risk(requested_risk, proposal)
+        decision_id = f'dec_{uuid4().hex}'
+        now_text = _now_text()
+        try:
+            with self.db.session() as connection:
+                connection.execute(
+                    'INSERT INTO decisions ( decision_id, title, status, risk_level, proposer_principal_id, proposer_role_id, proposal_json, created_at, updated_at ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
+                    (decision_id, title.strip(), 'proposed', risk_level, proposer.strip(), proposer_role_id.strip() if isinstance(proposer_role_id, str) and proposer_role_id.strip() else None, _serialize_json(dict(proposal)), now_text, now_text),
+                )
+        except Exception as exc:
+            return _internal_error(f'failed to propose decision: {exc}')
+        return (HTTPStatus.CREATED, {'decision_id': decision_id, 'status': 'proposed', 'risk_level': risk_level})
+
+    def _review_decision_request(self, request: Mapping[str, Any]) -> tuple[int, dict[str, Any]]:
+        decision_id = request.get('decision_id')
+        if not isinstance(decision_id, str) or not decision_id.strip():
+            return _invalid_argument('decision_id is required')
+        now = _utc_now()
+        deadline = _format_timestamp(now + timedelta(hours=48))
+        try:
+            with self.db.session() as connection:
+                row = self._fetch_decision(connection, decision_id.strip())
+                if row is None:
+                    return _invalid_argument('decision not found', details={'decision_id': decision_id}, http_status=HTTPStatus.NOT_FOUND)
+                if row['status'] not in ('proposed', 'under_review'):
+                    return _invalid_argument('decision cannot enter review from current status', details={'status': row['status']})
+                connection.execute('UPDATE decisions SET status = ?, review_deadline = ?, updated_at = ? WHERE decision_id = ?', ('under_review', deadline, _format_timestamp(now), decision_id.strip()))
+        except Exception as exc:
+            return _internal_error(f'failed to review decision: {exc}')
+        return (HTTPStatus.OK, {'decision_id': decision_id.strip(), 'status': 'under_review', 'review_deadline': deadline})
+
+    def _submit_review_request(self, request: Mapping[str, Any]) -> tuple[int, dict[str, Any]]:
+        decision_id = request.get('decision_id')
+        if not isinstance(decision_id, str) or not decision_id.strip():
+            return _invalid_argument('decision_id is required')
+        reviewer = request.get('reviewer')
+        if not isinstance(reviewer, str) or not reviewer.strip():
+            return _invalid_argument('reviewer is required')
+        reviewer_role_id = request.get('reviewer_role_id')
+        if reviewer_role_id is not None and not isinstance(reviewer_role_id, str):
+            return _invalid_argument('reviewer_role_id must be a string or null')
+        position = request.get('position')
+        if not isinstance(position, str) or position not in _REVIEW_POSITIONS:
+            return _invalid_argument(f'position must be one of {_REVIEW_POSITIONS}', details={'position': position})
+        reasoning = request.get('reasoning')
+        if not isinstance(reasoning, str) or not reasoning.strip():
+            return _invalid_argument('reasoning is required')
+        risk_categories = request.get('risk_categories', [])
+        if not isinstance(risk_categories, list) or any(not isinstance(item, str) for item in risk_categories):
+            return _invalid_argument('risk_categories must be an array of strings')
+        evidence_ids = request.get('evidence_ids', [])
+        if not isinstance(evidence_ids, list) or any(not isinstance(item, str) for item in evidence_ids):
+            return _invalid_argument('evidence_ids must be an array of strings')
+        review_id = f'rev_{uuid4().hex}'
+        now_text = _now_text()
+        try:
+            with self.db.session() as connection:
+                row = self._fetch_decision(connection, decision_id.strip())
+                if row is None:
+                    return _invalid_argument('decision not found', details={'decision_id': decision_id}, http_status=HTTPStatus.NOT_FOUND)
+                if reviewer.strip() == row['proposer_principal_id']:
+                    return _invalid_argument('reviewer must be independent from proposer')
+                connection.execute(
+                    'INSERT INTO decision_reviews ( review_id, decision_id, reviewer_principal_id, reviewer_role_id, position, reasoning, risk_categories, evidence_ids, created_at ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
+                    (review_id, decision_id.strip(), reviewer.strip(), reviewer_role_id.strip() if isinstance(reviewer_role_id, str) and reviewer_role_id.strip() else None, position, reasoning.strip(), _serialize_json(risk_categories), _serialize_json(evidence_ids), now_text),
+                )
+        except Exception as exc:
+            return _internal_error(f'failed to submit review: {exc}')
+        return (HTTPStatus.CREATED, {'review_id': review_id, 'decision_id': decision_id.strip(), 'position': position})
+
+    def _ratify_decision_request(self, request: Mapping[str, Any]) -> tuple[int, dict[str, Any]]:
+        decision_id = request.get('decision_id')
+        if not isinstance(decision_id, str) or not decision_id.strip():
+            return _invalid_argument('decision_id is required')
+        ratified_by = request.get('ratified_by')
+        if not isinstance(ratified_by, str) or not ratified_by.strip():
+            return _invalid_argument('ratified_by is required')
+        rationale = request.get('rationale')
+        if not isinstance(rationale, str) or not rationale.strip():
+            return _invalid_argument('rationale is required')
+        review_addressal = request.get('review_addressal')
+        if review_addressal is not None and not isinstance(review_addressal, str):
+            return _invalid_argument('review_addressal must be a string or null')
+        now_text = _now_text()
+        try:
+            with self.db.session() as connection:
+                row = self._fetch_decision(connection, decision_id.strip())
+                if row is None:
+                    return _invalid_argument('decision not found', details={'decision_id': decision_id}, http_status=HTTPStatus.NOT_FOUND)
+                risk_level = str(row['risk_level'])
+                status = str(row['status'])
+                low_self_ratify = risk_level == 'low' and status == 'proposed'
+                if status != 'under_review' and not low_self_ratify:
+                    return _invalid_argument('decision must be under_review before ratification', details={'status': status, 'risk_level': risk_level})
+                if _risk_rank(risk_level) >= _risk_rank('medium') and ratified_by.strip() == row['proposer_principal_id']:
+                    return _invalid_argument('medium or higher risk decisions require separation of duties')
+                reviews = connection.execute('SELECT * FROM decision_reviews WHERE decision_id = ? ORDER BY created_at ASC', (decision_id.strip(),)).fetchall()
+                if _risk_rank(risk_level) >= _risk_rank('high') and not reviews:
+                    return _invalid_argument('high or critical risk decisions require at least one independent review')
+                if risk_level == 'critical' and not any(len(str(review['reasoning']).strip()) > 50 for review in reviews):
+                    return _invalid_argument('critical risk decisions require a substantive review')
+                ratification = {
+                    'ratified_by': ratified_by.strip(),
+                    'rationale': rationale.strip(),
+                    'review_addressal': review_addressal.strip() if isinstance(review_addressal, str) else None,
+                    'conditions': request.get('conditions', []),
+                }
+                connection.execute('UPDATE decisions SET status = ?, ratification_json = ?, updated_at = ? WHERE decision_id = ?', ('ratified', _serialize_json(ratification), now_text, decision_id.strip()))
+        except Exception as exc:
+            return _internal_error(f'failed to ratify decision: {exc}')
+        return (HTTPStatus.OK, {'decision_id': decision_id.strip(), 'status': 'ratified'})
+
+    def _veto_decision_request(self, request: Mapping[str, Any]) -> tuple[int, dict[str, Any]]:
+        decision_id = request.get('decision_id')
+        if not isinstance(decision_id, str) or not decision_id.strip():
+            return _invalid_argument('decision_id is required')
+        vetoed_by = request.get('vetoed_by')
+        if not isinstance(vetoed_by, str) or not vetoed_by.strip():
+            return _invalid_argument('vetoed_by is required')
+        reason = request.get('reason')
+        if not isinstance(reason, str) or not reason.strip():
+            return _invalid_argument('reason is required')
+        now_text = _now_text()
+        try:
+            with self.db.session() as connection:
+                row = self._fetch_decision(connection, decision_id.strip())
+                if row is None:
+                    return _invalid_argument('decision not found', details={'decision_id': decision_id}, http_status=HTTPStatus.NOT_FOUND)
+                ratification = _decode_json(row['ratification_json']) or {}
+                ratification['veto'] = {'vetoed_by': vetoed_by.strip(), 'reason': reason.strip(), 'vetoed_at': now_text}
+                connection.execute('UPDATE decisions SET status = ?, ratification_json = ?, updated_at = ? WHERE decision_id = ?', ('revoked', _serialize_json(ratification), now_text, decision_id.strip()))
+        except Exception as exc:
+            return _internal_error(f'failed to veto decision: {exc}')
+        return (HTTPStatus.OK, {'decision_id': decision_id.strip(), 'status': 'revoked'})
+
+    def _get_decision_request(self, decision_id: str) -> tuple[int, dict[str, Any]]:
+        if not decision_id:
+            return _invalid_argument('decision_id is required')
+        try:
+            with self.db.session() as connection:
+                row = self._fetch_decision(connection, decision_id)
+                if row is None:
+                    return _invalid_argument('decision not found', details={'decision_id': decision_id}, http_status=HTTPStatus.NOT_FOUND)
+                reviews = connection.execute('SELECT * FROM decision_reviews WHERE decision_id = ? ORDER BY created_at ASC', (decision_id,)).fetchall()
+                return (HTTPStatus.OK, self._decision_dict(row, reviews))
+        except Exception as exc:
+            return _internal_error(f'failed to fetch decision: {exc}')
+
+    def _list_decisions_request(self, query: Mapping[str, list[str]]) -> tuple[int, dict[str, Any]]:
+        status = query.get('status', [None])[0]
+        risk_level = query.get('risk_level', [None])[0]
+        if status is not None and status not in _DECISION_STATUSES:
+            return _invalid_argument(f'status must be one of {_DECISION_STATUSES}', details={'status': status})
+        if risk_level is not None and risk_level not in _RISK_LEVELS:
+            return _invalid_argument(f'risk_level must be one of {_RISK_LEVELS}', details={'risk_level': risk_level})
+        clauses = []
+        params: list[str] = []
+        if status is not None:
+            clauses.append('status = ?')
+            params.append(status)
+        if risk_level is not None:
+            clauses.append('risk_level = ?')
+            params.append(risk_level)
+        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ''
+        try:
+            with self.db.session() as connection:
+                rows = connection.execute(f'SELECT * FROM decisions {where_sql} ORDER BY created_at DESC', params).fetchall()
+                return (HTTPStatus.OK, {'decisions': [self._decision_dict(row) for row in rows]})
+        except Exception as exc:
+            return _internal_error(f'failed to list decisions: {exc}')
+
     def health_view(self) -> tuple[int, dict[str, Any]]:
         error = self._ensure_council_available()
         if error is not None:
@@ -385,11 +632,30 @@ class CouncilRuntime:
         return (HTTPStatus.OK, {'ok': True, 'council_status': 'healthy', 'bypass_recommended': False})
 
     def handle_tool_request(self, endpoint: str, body: Mapping[str, Any]) -> tuple[int, dict[str, Any]]:
-        endpoint_map = {'/submit_task': self._invoke_request, '/list_backends': self._list_backends_request, '/record_dissent': self._record_dissent_request}
+        endpoint_map = {
+            '/submit_task': self._invoke_request,
+            '/list_backends': self._list_backends_request,
+            '/record_dissent': self._record_dissent_request,
+            '/propose_decision': self._propose_decision_request,
+            '/review_decision': self._review_decision_request,
+            '/ratify_decision': self._ratify_decision_request,
+            '/veto_decision': self._veto_decision_request,
+            '/submit_review': self._submit_review_request,
+        }
         handler = endpoint_map.get(endpoint)
         if handler is None:
             return _invalid_argument('unknown endpoint', details={'path': endpoint}, http_status=HTTPStatus.NOT_FOUND)
         return handler(body)
+
+    def handle_get_request(self, path: str) -> tuple[int, dict[str, Any]]:
+        parsed = urlparse(path)
+        if parsed.path == '/health':
+            return self.health_view()
+        if parsed.path.startswith('/decision/'):
+            return self._get_decision_request(parsed.path.removeprefix('/decision/'))
+        if parsed.path == '/decisions':
+            return self._list_decisions_request(parse_qs(parsed.query))
+        return _invalid_argument('unknown endpoint', details={'path': parsed.path}, http_status=HTTPStatus.NOT_FOUND)
 
 def _write_json(handler: BaseHTTPRequestHandler, status_code: int, payload: dict[str, Any]) -> None:
     encoded = _serialize_json(payload).encode('utf-8')
@@ -428,11 +694,7 @@ def make_handler(runtime: CouncilRuntime) -> type[BaseHTTPRequestHandler]:
         server_version = 'mk-council/0.1'
 
         def do_GET(self) -> None:
-            if self.path != '/health':
-                status_code, payload = _invalid_argument('unknown endpoint', details={'path': self.path}, http_status=HTTPStatus.NOT_FOUND)
-                _write_json(self, status_code, payload)
-                return
-            status_code, payload = runtime.health_view()
+            status_code, payload = runtime.handle_get_request(self.path)
             _write_json(self, status_code, payload)
 
         def do_POST(self) -> None:

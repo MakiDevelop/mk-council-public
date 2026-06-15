@@ -14,6 +14,8 @@ CORE_TABLES = {
     "routing_rules",
     "backend_health",
     "dissent_queue",
+    "decisions",
+    "decision_reviews",
 }
 
 
@@ -69,7 +71,7 @@ def test_ddl_executes_cleanly(tmp_path: Path) -> None:
     assert journal_mode.lower() == "wal"
 
 
-def test_five_core_tables_exist(db_path: Path) -> None:
+def test_core_tables_exist(db_path: Path) -> None:
     with _connect(db_path) as connection:
         rows = connection.execute(
             "SELECT name FROM sqlite_master WHERE type = 'table'"
